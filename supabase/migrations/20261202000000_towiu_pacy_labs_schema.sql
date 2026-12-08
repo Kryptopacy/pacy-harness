@@ -4,7 +4,7 @@
 -- Run this migration in your Pacy Labs Supabase SQL Editor (or via Supabase CLI).
 -- Security posture:
 --   * RLS enabled on every table in public schema.
---   * Policies strictly use auth.uid() = user_id (never user_metadata).
+--   * Policies strictly use (select auth.uid()) = user_id (never user_metadata).
 --   * Explicit GRANT to authenticated role only (never anon).
 --   * Daemon forwards the user's own Supabase JWT — no service_role key needed.
 -- ============================================================================
@@ -30,23 +30,23 @@ alter table public.towiu_sessions enable row level security;
 create policy "Users can view own sessions"
     on public.towiu_sessions for select
     to authenticated
-    using (auth.uid() = user_id);
+    using ((select auth.uid()) = user_id);
 
 create policy "Users can insert own sessions"
     on public.towiu_sessions for insert
     to authenticated
-    with check (auth.uid() = user_id);
+    with check ((select auth.uid()) = user_id);
 
 create policy "Users can update own sessions"
     on public.towiu_sessions for update
     to authenticated
-    using (auth.uid() = user_id)
-    with check (auth.uid() = user_id);
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
 
 create policy "Users can delete own sessions"
     on public.towiu_sessions for delete
     to authenticated
-    using (auth.uid() = user_id);
+    using ((select auth.uid()) = user_id);
 
 grant select, insert, update, delete on public.towiu_sessions to authenticated;
 
@@ -72,17 +72,17 @@ alter table public.towiu_eval_runs enable row level security;
 create policy "Users can view own eval runs"
     on public.towiu_eval_runs for select
     to authenticated
-    using (auth.uid() = user_id);
+    using ((select auth.uid()) = user_id);
 
 create policy "Users can insert own eval runs"
     on public.towiu_eval_runs for insert
     to authenticated
-    with check (auth.uid() = user_id);
+    with check ((select auth.uid()) = user_id);
 
 create policy "Users can delete own eval runs"
     on public.towiu_eval_runs for delete
     to authenticated
-    using (auth.uid() = user_id);
+    using ((select auth.uid()) = user_id);
 
 grant select, insert, delete on public.towiu_eval_runs to authenticated;
 
@@ -101,17 +101,17 @@ alter table public.towiu_user_settings enable row level security;
 create policy "Users can view own settings"
     on public.towiu_user_settings for select
     to authenticated
-    using (auth.uid() = user_id);
+    using ((select auth.uid()) = user_id);
 
 create policy "Users can insert own settings"
     on public.towiu_user_settings for insert
     to authenticated
-    with check (auth.uid() = user_id);
+    with check ((select auth.uid()) = user_id);
 
 create policy "Users can update own settings"
     on public.towiu_user_settings for update
     to authenticated
-    using (auth.uid() = user_id)
-    with check (auth.uid() = user_id);
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
 
 grant select, insert, update on public.towiu_user_settings to authenticated;
