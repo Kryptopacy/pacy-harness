@@ -268,3 +268,113 @@ def test_workspace_files_management_and_server_endpoints(tmp_path: Path, monkeyp
     mcp_resp = client.get("/mcp/servers", headers=headers)
     assert mcp_resp.status_code == 200
     assert "servers" in mcp_resp.json()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_completion_retries_429_and_parses_reasoning(tmp_path: Path):
+    import httpx
+    from towiu.agent import _accumulate_stream
+    from towiu.client import LLMClient
+
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(429, headers={"retry-after": "0.01"}, text="rate limited")
+        sse = (
+            'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"hello "}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(handler)
+    orig_async_client = httpx.AsyncClient
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return orig_async_client(*args, **kwargs)
+
+    cfg = ModelProviderConfig(base_url="https://mock.local/v1", api_key="k", model_name="m")
+    client = LLMClient(cfg, max_retries=2, base_backoff=0.01)
+
+    events = []
+
+    async def cb(ev):
+        events.append(ev)
+
+    with patch("towiu.client.httpx.AsyncClient", side_effect=client_factory):
+        msg = await _accumulate_stream(client, [{"role": "user", "content": "hi"}], [], cb)
+
+    assert attempts["count"] == 2
+    assert msg["content"] == "hello world"
+    assert msg["_reasoning"] == "step 1"
+    assert any(e.get("type") == "reasoning_delta" and e.get("content") == "step 1" for e in events)
+    assert any(e.get("type") == "assistant_delta" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_toml_and_js_diagnostics_and_multitenant_isolation(tmp_path: Path, monkeypatch):
+    import towiu.server as srv
+
+    bad_toml = tmp_path / "broken.toml"
+    bad_toml.write_text("[section\nkey = 1\n", encoding="utf-8")
+    toml_diags = await collect_file_diagnostics(bad_toml, tmp_path)
+    assert toml_diags and "TOMLDecodeError" in toml_diags[0]
+
+    ok_toml = tmp_path / "ok.toml"
+    ok_toml.write_text('[section]\nkey = 1\n', encoding="utf-8")
+    assert await collect_file_diagnostics(ok_toml, tmp_path) == []
+
+    monkeypatch.setattr(srv.config, "multi_tenant_workspaces", True)
+    monkeypatch.setattr(srv.config, "workspace_root", str(tmp_path))
+
+    class FakeAuth:
+        def __init__(self, uid: str):
+            self.mode = "supabase"
+            self.user_id = uid
+
+    ws_a = srv._user_base_workspace(FakeAuth("user-alpha"))
+    ws_b = srv._user_base_workspace(FakeAuth("user-beta"))
+    assert ws_a != ws_b
+    assert ws_a.exists() and ws_b.exists()
+    assert str(ws_a).startswith(str(tmp_path.resolve()))
+
+
+def test_ws_annotate_persists_to_session_log(tmp_path: Path, monkeypatch):
+    import towiu.server as srv
+
+    monkeypatch.setattr(srv.config, "secret_token", "sec-ann")
+    monkeypatch.setattr(srv.config, "workspace_root", str(tmp_path))
+    monkeypatch.setattr(srv.config, "multi_tenant_workspaces", False)
+
+    client = TestClient(srv.app)
+    sid_resp = client.post("/sessions", json={"title": "Ann Test"}, headers={"Authorization": "Bearer sec-ann"})
+    assert sid_resp.status_code == 200
+    sid = sid_resp.json()["session_id"]
+
+    with client.websocket_connect("/ws?token=sec-ann") as ws:
+        ws.send_json({"action": "switch_session", "session_id": sid})
+        switched = ws.receive_json()
+        assert switched["type"] == "session_switched"
+
+        ws.send_json({
+            "action": "annotate",
+            "id": "ann_test_1",
+            "target_index": 0,
+            "target_kind": "assistant_message",
+            "excerpt": "def foo():",
+            "note": "Keep signature untouched",
+        })
+        ev = ws.receive_json()
+        assert ev["type"] == "annotation_added"
+        assert ev["id"] == "ann_test_1"
+        assert ev["note"] == "Keep signature untouched"
+
+        # Switching back replays persisted annotation event from session JSONL log
+        ws.send_json({"action": "switch_session", "session_id": sid})
+        replayed = ws.receive_json()
+        assert any(e.get("type") == "annotation_added" and e.get("id") == "ann_test_1" for e in replayed["events"])
+

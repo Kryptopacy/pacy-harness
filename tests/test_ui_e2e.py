@@ -164,13 +164,27 @@ def test_ui_routes_render_and_command_palette(next_ui_url: str) -> None:
                 body_len = await page.evaluate("() => (document.body.innerText || '').trim().length")
                 assert body_len > 20, f"{route} rendered empty body"
 
-            # Verify global Ctrl+K Command Palette on Console (/)
+            # Verify global Ctrl+K Command Palette & tab switching on Console (/)
             await page.goto(f"{next_ui_url}/", wait_until="networkidle")
             await page.keyboard.press("Control+k")
             palette = page.get_by_role("dialog", name="Command palette")
             await palette.wait_for(state="visible", timeout=5000)
             await page.keyboard.press("Escape")
             await palette.wait_for(state="hidden", timeout=5000)
+
+            await page.get_by_role("tab", name="Browser").click()
+            await page.get_by_placeholder("CSS / text selector (e.g. button:has-text('Sign in'))").wait_for(
+                state="visible", timeout=5000
+            )
+            await page.get_by_role("tab", name="Review / Diff").click()
+            await page.get_by_role("tab", name="Agent Stream").click()
+
+            # Verify /ide loads file explorer cleanly (and sample.py when daemon started by fixture)
+            await page.goto(f"{next_ui_url}/ide", wait_until="networkidle")
+            sample_item = page.get_by_text("sample.py").first
+            if await sample_item.count() > 0:
+                await sample_item.click()
+                await page.wait_for_timeout(200)
 
             assert page_errors == [], f"Uncaught page errors during E2E navigation: {page_errors}"
             await context.close()

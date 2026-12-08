@@ -111,6 +111,7 @@ Connect to `ws://<daemon_host>:8765/ws?token=<token>`.
 ### Client Actions
 - `chat`: `{ "action": "chat", "messages": [...], "max_iterations": 25, "policy": "full_access", "require_approval": true, "resume": false, "session_id": "...", "byok": {...} }`
 - `steer`: `{ "action": "steer", "content": "..." }`
+- `annotate`: `{ "action": "annotate", "target_index": 3, "target_kind": "assistant_message", "excerpt": "...", "note": "..." }`
 - `approval_response`: `{ "action": "approval_response", "call_id": "...", "approved": true }`
 - `cancel`: `{ "action": "cancel" }`
 
@@ -118,13 +119,15 @@ Connect to `ws://<daemon_host>:8765/ws?token=<token>`.
 | Event Type | Purpose |
 |---|---|
 | `session_started` | Confirms `session_id`, `resumed`, and historical `events` if resuming. |
-| `assistant_delta` / `assistant_message` | Streaming tokens and finalized assistant responses. |
+| `reasoning_delta` | Streaming reasoning/thinking tokens emitted before tool calls or reply. |
+| `assistant_delta` / `assistant_message` | Streaming tokens and finalized assistant responses (with optional `reasoning` trace). |
 | `tool_call_start` / `tool_call_end` | Dispatched tool name/arguments and execution output/status. |
 | `usage_update` | Live token telemetry (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `context_window`, `utilization_pct`). |
 | `browser_state` | Live Playwright screenshot (`screenshot_b64`), URL, title, console, and network errors. |
 | `turn_checkpoint` / `checkpoint_turn` | Per-turn snapshot index usable with `POST /session/revert`. |
 | `subagent_start` / `subagent_end` | Delegated worker status (`role`, `task`, `summary`). |
 | `steer_queued` / `steer_injected` | Mid-run operator steer lifecycle. |
+| `annotation_added` | Persisted inline annotation pinned to an `assistant_message` or `tool_call_end` event. |
 | `follow_up_queued` / `follow_up_started` | Queued follow-up task lifecycle. |
 | `approval_request` | High-impact tool confirmation prompt with blast-radius `impact` metadata. |
 | `context_compacted` | Token count transition (`tokens_before`, `tokens_after`). |

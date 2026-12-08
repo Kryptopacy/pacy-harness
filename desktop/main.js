@@ -1,6 +1,52 @@
 const { app, BrowserWindow, shell } = require("electron");
+const { spawn } = require("child_process");
+const path = require("path");
 
 const TARGET_URL = process.env.HARNESS_URL || "http://localhost:3000";
+const AUTO_SPAWN = process.env.HARNESS_AUTO_SPAWN === "1";
+const childProcs = [];
+
+function startLocalStack() {
+  if (!AUTO_SPAWN) return;
+  const repoRoot = path.resolve(__dirname, "..");
+  const uiRoot = path.join(repoRoot, "ui");
+  const isWin = process.platform === "win32";
+  try {
+    const daemon = spawn("uv", ["run", "towiu"], {
+      cwd: repoRoot,
+      stdio: "ignore",
+      shell: isWin,
+      windowsHide: true,
+    });
+    childProcs.push(daemon);
+    const uiProc = spawn(isWin ? "npm.cmd" : "npm", ["run", "start"], {
+      cwd: uiRoot,
+      stdio: "ignore",
+      shell: isWin,
+      windowsHide: true,
+    });
+    childProcs.push(uiProc);
+  } catch {
+    // Non-fatal: offline fallback card guides manual startup
+  }
+}
+
+function stopLocalStack() {
+  for (const proc of childProcs) {
+    try {
+      if (proc && !proc.killed) {
+        if (process.platform === "win32" && proc.pid) {
+          spawn("taskkill", ["/F", "/T", "/PID", String(proc.pid)], { stdio: "ignore", windowsHide: true });
+        } else {
+          proc.kill("SIGTERM");
+        }
+      }
+    } catch {
+      // ignore teardown errors
+    }
+  }
+  childProcs.length = 0;
+}
 
 function buildOfflineHtml(url, reason) {
   const escapedUrl = String(url).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -83,6 +129,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  startLocalStack();
   createWindow();
 
   app.on("activate", () => {
@@ -90,6 +137,11 @@ app.whenReady().then(() => {
   });
 });
 
+app.on("before-quit", () => {
+  stopLocalStack();
+});
+
 app.on("window-all-closed", () => {
+  stopLocalStack();
   if (process.platform !== "darwin") app.quit();
 });

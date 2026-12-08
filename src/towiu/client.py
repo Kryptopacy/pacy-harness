@@ -68,6 +68,16 @@ class LLMClient:
             payload["stream_options"] = {"include_usage": True}
         return payload
 
+    def _retry_delay(self, attempt: int, retry_after: Optional[str]) -> float:
+        if retry_after is not None:
+            try:
+                delay = min(float(retry_after), 60.0)
+            except ValueError:
+                delay = self.base_backoff * (2 ** attempt)
+        else:
+            delay = self.base_backoff * (2 ** attempt)
+        return delay + random.uniform(0, 0.5)  # jitter to avoid thundering herd
+
     async def _post_with_retries(self, payload: Dict[str, Any]) -> httpx.Response:
         url = f"{self.base_url}/chat/completions"
         last_error: Exception | None = None
@@ -89,15 +99,7 @@ class LLMClient:
 
             if attempt >= self.max_retries:
                 break
-            if retry_after is not None:
-                try:
-                    delay = min(float(retry_after), 60.0)
-                except ValueError:
-                    delay = self.base_backoff * (2 ** attempt)
-            else:
-                delay = self.base_backoff * (2 ** attempt)
-            delay += random.uniform(0, 0.5)  # jitter to avoid thundering herd
-            await asyncio.sleep(delay)
+            await asyncio.sleep(self._retry_delay(attempt, retry_after))
 
         raise RuntimeError(
             f"LLM request failed after {self.max_retries + 1} attempts: {last_error}"
@@ -118,21 +120,49 @@ class LLMClient:
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
+        """Stream SSE completion chunks, retrying transient errors before first chunk."""
         url = f"{self.base_url}/chat/completions"
         payload = self._payload(messages, tools, stream=True)
+        last_error: Exception | None = None
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            async with client.stream("POST", url, headers=self.headers, json=payload) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line:
-                        continue
-                    if line.startswith("data: "):
-                        raw_data = line[len("data: "):].strip()
-                        if raw_data == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(raw_data)
-                            yield chunk
-                        except Exception:
-                            continue
+        for attempt in range(self.max_retries + 1):
+            yielded_any = False
+            retry_after: Optional[str] = None
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    async with client.stream("POST", url, headers=self.headers, json=payload) as resp:
+                        if resp.status_code in RETRYABLE_STATUS:
+                            body = await resp.aread()
+                            last_error = RuntimeError(
+                                f"Provider returned {resp.status_code}: {body.decode('utf-8', errors='replace')[:300]}"
+                            )
+                            retry_after = resp.headers.get("retry-after")
+                        else:
+                            resp.raise_for_status()
+                            async for line in resp.aiter_lines():
+                                if not line:
+                                    continue
+                                if line.startswith("data: "):
+                                    raw_data = line[len("data: "):].strip()
+                                    if raw_data == "[DONE]":
+                                        return
+                                    try:
+                                        chunk = json.loads(raw_data)
+                                    except Exception:
+                                        continue
+                                    yielded_any = True
+                                    yield chunk
+                            return
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                if yielded_any:
+                    raise RuntimeError(f"LLM stream interrupted after partial output: {e}") from e
+                last_error = e
+                retry_after = None
+
+            if attempt >= self.max_retries:
+                break
+            await asyncio.sleep(self._retry_delay(attempt, retry_after))
+
+        raise RuntimeError(
+            f"LLM stream failed after {self.max_retries + 1} attempts: {last_error}"
+        )

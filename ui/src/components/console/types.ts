@@ -26,11 +26,26 @@ export interface UsageInfo {
   utilization_pct: number;
 }
 
+export interface OutputAnnotation {
+  id: string;
+  targetIndex: number;
+  targetKind: "assistant_message" | "tool_call_end";
+  excerpt: string;
+  note: string;
+  createdAt: number;
+}
+
 export interface AgentEvent {
   type: string;
+  id?: string;
   iteration?: number;
   content?: string;
+  reasoning?: string;
   tool?: string;
+  target_index?: number;
+  target_kind?: "assistant_message" | "tool_call_end";
+  excerpt?: string;
+  note?: string;
   arguments?: Record<string, unknown>;
   output?: string;
   success?: boolean;

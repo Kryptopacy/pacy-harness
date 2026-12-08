@@ -27,6 +27,7 @@ import {
   Globe,
   RotateCcw,
   Bot,
+  MessageSquarePlus,
 } from "lucide-react";
 import { authedFetch, daemonWsUrl } from "@/lib/daemon";
 import { getCredential } from "@/lib/auth";
@@ -34,12 +35,19 @@ import type {
   AgentEvent,
   BrowserState,
   GitDiffData,
+  OutputAnnotation,
   SessionItem,
   UsageInfo,
 } from "@/components/console/types";
-import { LiveBrowserPane } from "@/components/console/LiveBrowserPane";
+import { LiveBrowserPane, type BrowserPaneAction } from "@/components/console/LiveBrowserPane";
 import { ReviewDiffPanel } from "@/components/console/ReviewDiffPanel";
 import { ApprovalGate, impactStyle } from "@/components/console/ApprovalGate";
+import {
+  AnnotationComposer,
+  AttachedReferencesTray,
+  PinnedAnnotationsList,
+  formatPromptWithRefs,
+} from "@/components/console/OutputAnnotator";
 
 export default function AgentConsole() {
   const [prompt, setPrompt] = useState("");
@@ -48,6 +56,7 @@ export default function AgentConsole() {
   const [isConnected, setIsConnected] = useState(false);
   const [activeTab, setActiveTab] = useState<"stream" | "tools" | "media" | "browser" | "review">("stream");
   const [streamText, setStreamText] = useState("");
+  const [reasoningText, setReasoningText] = useState("");
   const [browserState, setBrowserState] = useState<BrowserState | null>(null);
   const [browserUrlInput, setBrowserUrlInput] = useState("http://localhost:3000");
   const [browserMode, setBrowserMode] = useState<"playwright" | "iframe">("playwright");
@@ -61,6 +70,19 @@ export default function AgentConsole() {
   const [resume, setResume] = useState(false);
   const [followUpQueue, setFollowUpQueue] = useState<string[]>([]);
   const [steerNotice, setSteerNotice] = useState<string | null>(null);
+  const [annotations, setAnnotations] = useState<OutputAnnotation[]>([]);
+  const [attachedRefs, setAttachedRefs] = useState<OutputAnnotation[]>([]);
+  const [draftAnnotation, setDraftAnnotation] = useState<{
+    targetIndex: number;
+    targetKind: "assistant_message" | "tool_call_end";
+    excerpt: string;
+    note: string;
+  } | null>(null);
+  const [selectionHint, setSelectionHint] = useState<{
+    targetIndex: number;
+    targetKind: "assistant_message" | "tool_call_end";
+    text: string;
+  } | null>(null);
 
   // Sessions and Worktrees
   const [sessionsList, setSessionsList] = useState<SessionItem[]>([]);
@@ -240,12 +262,17 @@ export default function AgentConsole() {
             if (data.state.url) setBrowserUrlInput(data.state.url);
             return;
           }
+          if (data.type === "reasoning_delta") {
+            setReasoningText((prev) => prev + (data.content || ""));
+            return;
+          }
           if (data.type === "assistant_delta") {
             setStreamText((prev) => prev + (data.content || ""));
             return;
           }
           if (data.type === "assistant_message") {
             setStreamText("");
+            setReasoningText("");
           }
           if (data.type === "session_start") {
             setSessionId(data.session_id || null);
@@ -255,7 +282,30 @@ export default function AgentConsole() {
             setSessionId(data.session_id || null);
             if (data.events) {
               setEvents(data.events);
+              const restoredAnns: OutputAnnotation[] = data.events
+                .filter((e: AgentEvent) => e.type === "annotation_added" && typeof e.target_index === "number")
+                .map((e: AgentEvent, i: number) => ({
+                  id: e.id || `ann_restored_${i}`,
+                  targetIndex: e.target_index!,
+                  targetKind: e.target_kind || "assistant_message",
+                  excerpt: e.excerpt || "",
+                  note: e.note || "",
+                  createdAt: Date.now(),
+                }));
+              setAnnotations(restoredAnns);
             }
+            return;
+          }
+          if (data.type === "annotation_added" && typeof data.target_index === "number") {
+            const ann: OutputAnnotation = {
+              id: data.id || `ann_${Date.now()}`,
+              targetIndex: data.target_index,
+              targetKind: data.target_kind || "assistant_message",
+              excerpt: data.excerpt || "",
+              note: data.note || "",
+              createdAt: Date.now(),
+            };
+            setAnnotations((prev) => (prev.some((a) => a.id === ann.id) ? prev : [...prev, ann]));
             return;
           }
           if (data.type === "approval_request") {
@@ -311,7 +361,7 @@ export default function AgentConsole() {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [events, streamText]);
+  }, [events, streamText, reasoningText]);
 
   const respondApproval = (approved: boolean) => {
     if (!pendingApproval || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
@@ -332,7 +382,12 @@ export default function AgentConsole() {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     setSessionId(targetSid);
     setEvents([]);
+    setAnnotations([]);
+    setAttachedRefs([]);
+    setDraftAnnotation(null);
+    setSelectionHint(null);
     setStreamText("");
+    setReasoningText("");
     wsRef.current.send(JSON.stringify({
       action: "switch_session",
       session_id: targetSid,
@@ -453,35 +508,103 @@ export default function AgentConsole() {
 
   // Mid-Run Steering (server echoes steer_queued back so we avoid duplicates)
   const handleSteer = () => {
-    if (!prompt.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    const steerText = prompt.trim();
+    const composed = formatPromptWithRefs(prompt, attachedRefs);
+    if (!composed || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     wsRef.current.send(JSON.stringify({
       action: "steer",
-      content: steerText,
+      content: composed,
     }));
     setPrompt("");
+    setAttachedRefs([]);
   };
 
   // Follow-Up Queue (preserves active BYOK settings)
   const handleQueueFollowUp = () => {
-    if (!prompt.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    const taskText = prompt.trim();
-    wsRef.current.send(JSON.stringify(buildChatPayload(taskText)));
+    const composed = formatPromptWithRefs(prompt, attachedRefs);
+    if (!composed || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(JSON.stringify(buildChatPayload(composed)));
     setPrompt("");
+    setAttachedRefs([]);
   };
 
   const handleRunAgent = () => {
-    if (!prompt.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    const taskText = prompt.trim();
+    const composed = formatPromptWithRefs(prompt, attachedRefs);
+    if (!composed || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     setIsRunning(true);
     setEvents((prev) =>
       resume && prev.length > 0
-        ? [...prev, { type: "user_prompt", content: taskText }]
-        : [{ type: "user_prompt", content: taskText }]
+        ? [...prev, { type: "user_prompt", content: composed }]
+        : [{ type: "user_prompt", content: composed }]
     );
+    if (!resume) {
+      setAnnotations([]);
+    }
     setStreamText("");
-    wsRef.current.send(JSON.stringify(buildChatPayload(taskText)));
+    setReasoningText("");
+    wsRef.current.send(JSON.stringify(buildChatPayload(composed)));
     setPrompt("");
+    setAttachedRefs([]);
+  };
+
+  const captureBlockSelection = (
+    targetIndex: number,
+    targetKind: "assistant_message" | "tool_call_end"
+  ) => {
+    if (typeof window === "undefined") return;
+    const raw = window.getSelection()?.toString().trim() || "";
+    if (raw.length >= 2) {
+      setSelectionHint({ targetIndex, targetKind, text: raw.slice(0, 600) });
+    }
+  };
+
+  const openAnnotator = (
+    targetIndex: number,
+    targetKind: "assistant_message" | "tool_call_end",
+    fallbackText: string
+  ) => {
+    const chosen =
+      selectionHint && selectionHint.targetIndex === targetIndex
+        ? selectionHint.text
+        : (fallbackText || "").trim().slice(0, 220);
+    setDraftAnnotation({ targetIndex, targetKind, excerpt: chosen, note: "" });
+  };
+
+  const commitAnnotation = (attachToPrompt: boolean) => {
+    if (!draftAnnotation) return;
+    if (!draftAnnotation.excerpt.trim() && !draftAnnotation.note.trim()) return;
+    const ann: OutputAnnotation = {
+      id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      targetIndex: draftAnnotation.targetIndex,
+      targetKind: draftAnnotation.targetKind,
+      excerpt: draftAnnotation.excerpt.trim(),
+      note: draftAnnotation.note.trim(),
+      createdAt: Date.now(),
+    };
+    setAnnotations((prev) => [...prev, ann]);
+    if (attachToPrompt) {
+      setAttachedRefs((prev) => [...prev, ann]);
+    }
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({
+        action: "annotate",
+        id: ann.id,
+        target_index: ann.targetIndex,
+        target_kind: ann.targetKind,
+        excerpt: ann.excerpt,
+        note: ann.note,
+      }));
+    }
+    setDraftAnnotation(null);
+    setSelectionHint(null);
+  };
+
+  const attachReference = (ann: OutputAnnotation) => {
+    setAttachedRefs((prev) => (prev.some((r) => r.id === ann.id) ? prev : [...prev, ann]));
+  };
+
+  const deleteAnnotation = (id: string) => {
+    setAnnotations((prev) => prev.filter((a) => a.id !== id));
+    setAttachedRefs((prev) => prev.filter((r) => r.id !== id));
   };
 
   const handleCreatePR = async () => {
@@ -507,7 +630,7 @@ export default function AgentConsole() {
     }
   };
 
-  const handleBrowserAction = async (action: "navigate" | "screenshot" | "scroll", extra?: Record<string, unknown>) => {
+  const handleBrowserAction = async (action: BrowserPaneAction, extra?: Record<string, unknown>) => {
     setBrowserBusy(true);
     setBrowserError("");
     try {
@@ -688,7 +811,9 @@ export default function AgentConsole() {
           >
             <span className={`w-1.5 h-1.5 rounded-full ${isConnected ? "bg-emerald-400 animate-pulse" : "bg-rose-400"}`} />
             {usageInfo
-              ? `Ctx: ${usageInfo.utilization_pct}% (${usageInfo.prompt_tokens.toLocaleString()}/${usageInfo.context_window.toLocaleString()})`
+              ? `Ctx: ${usageInfo.utilization_pct}% (${usageInfo.prompt_tokens.toLocaleString()}/${usageInfo.context_window.toLocaleString()})${
+                  usageInfo.cached_tokens > 0 ? ` · ${usageInfo.cached_tokens.toLocaleString()} cached` : ""
+                }`
               : lastCompaction
               ? `Compacted: ${lastCompaction.tokens_before}→${lastCompaction.tokens_after} tok`
               : `Events: ${events.length} · Compactions: ${compactionEvents.length}`}
@@ -864,7 +989,7 @@ export default function AgentConsole() {
               setBrowserMode={setBrowserMode}
               browserBusy={browserBusy}
               browserError={browserError}
-              onAction={(action) => void handleBrowserAction(action)}
+              onAction={(action, extra) => void handleBrowserAction(action, extra)}
             />
           ) : activeTab === "media" ? (
             /* Media Output Tab */
@@ -907,7 +1032,7 @@ export default function AgentConsole() {
           ) : (
             /* Default: Agent Stream Tab */
             <div ref={scrollRef} className="flex-1 p-4 overflow-y-auto font-mono text-xs space-y-3">
-              {events.length === 0 && !streamText ? (
+              {events.length === 0 && !streamText && !reasoningText ? (
                 <div className="h-full flex flex-col items-center justify-center text-slate-500 space-y-2">
                   <Terminal className="w-8 h-8 opacity-40" />
                   <p>Harness ready. Enter a task below to start the autonomous agent loop.</p>
@@ -996,18 +1121,90 @@ export default function AgentConsole() {
                       );
                     }
                     if (ev.type === "assistant_message") {
+                      const blockAnns = annotations.filter((a) => a.targetIndex === idx);
+                      const hasSelection = selectionHint && selectionHint.targetIndex === idx;
                       return (
-                        <div key={idx} className="p-3 rounded-lg bg-white/5 border border-white/5 text-slate-200 whitespace-pre-wrap flex items-start justify-between">
-                          <div>
-                            <span className="font-bold text-violet-400">Agent:</span> {ev.content}
+                        <div
+                          key={idx}
+                          onMouseUp={() => captureBlockSelection(idx, "assistant_message")}
+                          onKeyUp={() => captureBlockSelection(idx, "assistant_message")}
+                          className="p-3 rounded-lg bg-white/5 border border-white/5 text-slate-200 whitespace-pre-wrap flex flex-col gap-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 space-y-2">
+                              {ev.reasoning && (
+                                <details className="rounded-md bg-slate-900/70 border border-slate-700/50 px-2.5 py-1.5 text-[11px] text-slate-400">
+                                  <summary className="cursor-pointer font-semibold text-slate-300 select-none">
+                                    Reasoning Trace
+                                  </summary>
+                                  <div className="mt-1.5 whitespace-pre-wrap text-slate-400">{ev.reasoning}</div>
+                                </details>
+                              )}
+                              {ev.content && (
+                                <div className="select-text">
+                                  <span className="font-bold text-violet-400">Agent #{idx + 1}:</span> {ev.content}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openAnnotator(idx, "assistant_message", ev.content || ev.reasoning || "")}
+                                title="Annotate or reference part of this response"
+                                className="px-2 py-1 rounded bg-white/5 hover:bg-cyan-500/20 text-slate-400 hover:text-cyan-300 text-[10px] flex items-center gap-1 transition-colors cursor-pointer"
+                              >
+                                <MessageSquarePlus className="w-3 h-3" /> Annotate
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleForkSession(idx)}
+                                title="Fork session from this point"
+                                className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white text-[10px] flex items-center gap-1 transition-colors cursor-pointer"
+                              >
+                                <GitFork className="w-3 h-3" /> Fork
+                              </button>
+                            </div>
                           </div>
-                          <button
-                            onClick={() => handleForkSession(idx)}
-                            title="Fork session from this point"
-                            className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white text-[10px] flex items-center gap-1 transition-colors cursor-pointer"
-                          >
-                            <GitFork className="w-3 h-3" /> Fork
-                          </button>
+
+                          {hasSelection && !draftAnnotation && (
+                            <div className="flex items-center justify-between px-2.5 py-1.5 rounded bg-cyan-950/60 border border-cyan-500/40 text-[11px]">
+                              <span className="text-cyan-200 truncate mr-2 font-mono">
+                                Selected: &ldquo;{selectionHint.text}&rdquo;
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openAnnotator(idx, "assistant_message", selectionHint.text)}
+                                className="px-2 py-0.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold shrink-0 cursor-pointer"
+                              >
+                                Quote & Annotate
+                              </button>
+                            </div>
+                          )}
+
+                          <PinnedAnnotationsList
+                            annotations={blockAnns}
+                            onAttachRef={attachReference}
+                            onDelete={deleteAnnotation}
+                          />
+
+                          {draftAnnotation && draftAnnotation.targetIndex === idx && (
+                            <AnnotationComposer
+                              excerpt={draftAnnotation.excerpt}
+                              note={draftAnnotation.note}
+                              onChangeExcerpt={(excerpt) =>
+                                setDraftAnnotation((prev) => (prev ? { ...prev, excerpt } : prev))
+                              }
+                              onChangeNote={(note) =>
+                                setDraftAnnotation((prev) => (prev ? { ...prev, note } : prev))
+                              }
+                              onPinAndReference={() => commitAnnotation(true)}
+                              onPinOnly={() => commitAnnotation(false)}
+                              onCancel={() => {
+                                setDraftAnnotation(null);
+                                setSelectionHint(null);
+                              }}
+                            />
+                          )}
                         </div>
                       );
                     }
@@ -1019,9 +1216,68 @@ export default function AgentConsole() {
                       );
                     }
                     if (ev.type === "tool_call_end") {
+                      const blockAnns = annotations.filter((a) => a.targetIndex === idx);
+                      const hasSelection = selectionHint && selectionHint.targetIndex === idx;
                       return (
-                        <div key={idx} className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 whitespace-pre-wrap">
-                          <span className="font-bold">[Tool Result]</span> {ev.output}
+                        <div
+                          key={idx}
+                          onMouseUp={() => captureBlockSelection(idx, "tool_call_end")}
+                          onKeyUp={() => captureBlockSelection(idx, "tool_call_end")}
+                          className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 whitespace-pre-wrap space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 select-text">
+                              <span className="font-bold">[Tool Result #{idx + 1}]</span> {ev.output}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openAnnotator(idx, "tool_call_end", ev.output || "")}
+                              title="Annotate or reference this tool output"
+                              className="px-2 py-0.5 rounded bg-white/5 hover:bg-cyan-500/20 text-emerald-200 hover:text-cyan-200 text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                            >
+                              <MessageSquarePlus className="w-3 h-3" /> Annotate
+                            </button>
+                          </div>
+
+                          {hasSelection && !draftAnnotation && (
+                            <div className="flex items-center justify-between px-2.5 py-1.5 rounded bg-cyan-950/60 border border-cyan-500/40 text-[11px]">
+                              <span className="text-cyan-200 truncate mr-2 font-mono">
+                                Selected: &ldquo;{selectionHint.text}&rdquo;
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openAnnotator(idx, "tool_call_end", selectionHint.text)}
+                                className="px-2 py-0.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold shrink-0 cursor-pointer"
+                              >
+                                Quote & Annotate
+                              </button>
+                            </div>
+                          )}
+
+                          <PinnedAnnotationsList
+                            annotations={blockAnns}
+                            onAttachRef={attachReference}
+                            onDelete={deleteAnnotation}
+                          />
+
+                          {draftAnnotation && draftAnnotation.targetIndex === idx && (
+                            <AnnotationComposer
+                              excerpt={draftAnnotation.excerpt}
+                              note={draftAnnotation.note}
+                              onChangeExcerpt={(excerpt) =>
+                                setDraftAnnotation((prev) => (prev ? { ...prev, excerpt } : prev))
+                              }
+                              onChangeNote={(note) =>
+                                setDraftAnnotation((prev) => (prev ? { ...prev, note } : prev))
+                              }
+                              onPinAndReference={() => commitAnnotation(true)}
+                              onPinOnly={() => commitAnnotation(false)}
+                              onCancel={() => {
+                                setDraftAnnotation(null);
+                                setSelectionHint(null);
+                              }}
+                            />
+                          )}
                         </div>
                       );
                     }
@@ -1058,6 +1314,12 @@ export default function AgentConsole() {
                     }
                     return null;
                   })}
+                  {reasoningText && (
+                    <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-700/50 text-slate-400 whitespace-pre-wrap text-[11px]">
+                      <span className="font-bold text-slate-300">Thinking:</span> {reasoningText}
+                      <span className="animate-pulse">▍</span>
+                    </div>
+                  )}
                   {streamText && (
                     <div className="p-3 rounded-lg bg-white/5 border border-violet-500/20 text-slate-200 whitespace-pre-wrap">
                       <span className="font-bold text-violet-400">Agent:</span> {streamText}
@@ -1076,6 +1338,12 @@ export default function AgentConsole() {
 
           {/* Prompt Input Box & Operator Steering/Queue Controls */}
           <div className="p-3 border-t border-white/10 bg-white/5 flex flex-col gap-2">
+            {/* Attached AI output reference chips */}
+            <AttachedReferencesTray
+              refs={attachedRefs}
+              onRemove={(id) => setAttachedRefs((prev) => prev.filter((r) => r.id !== id))}
+              onClear={() => setAttachedRefs([])}
+            />
             {/* Follow-up queue indicator pill tray */}
             {followUpQueue.length > 0 && (
               <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-blue-950/40 border border-blue-500/30 text-xs text-blue-300">
@@ -1183,7 +1451,7 @@ export default function AgentConsole() {
                 <>
                   <button
                     onClick={handleSteer}
-                    disabled={!isConnected || !prompt.trim()}
+                    disabled={!isConnected || (!prompt.trim() && attachedRefs.length === 0)}
                     title="Inject directive mid-flight into current loop (Cmd+Enter / Ctrl+Enter)"
                     className="px-3 py-2.5 rounded-lg bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md disabled:opacity-50 transition-all cursor-pointer"
                   >
@@ -1191,7 +1459,7 @@ export default function AgentConsole() {
                   </button>
                   <button
                     onClick={handleQueueFollowUp}
-                    disabled={!isConnected || !prompt.trim()}
+                    disabled={!isConnected || (!prompt.trim() && attachedRefs.length === 0)}
                     title="Queue follow-up task to execute next (Enter)"
                     className="px-3 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md disabled:opacity-50 transition-all cursor-pointer"
                   >
@@ -1209,7 +1477,7 @@ export default function AgentConsole() {
                 /* Single Action Button when Idle: Execute */
                 <button
                   onClick={handleRunAgent}
-                  disabled={!isConnected || !prompt.trim()}
+                  disabled={!isConnected || (!prompt.trim() && attachedRefs.length === 0)}
                   className="px-5 py-2.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-sm font-semibold flex items-center gap-2 shadow-md disabled:opacity-50 transition-all cursor-pointer"
                 >
                   <Play className="w-4 h-4 fill-current" /> Execute

@@ -25,6 +25,29 @@ TEXT_SUFFIXES = {
     ".toml", ".html", ".css", ".scss", ".sh", ".ps1", ".rs", ".go", ".java",
     ".c", ".h", ".cpp", ".hpp", ".sql", ".env", ".gitignore", ".cfg", ".ini",
 }
+_SAFE_MIME_MAP = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".pdf": "application/pdf",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".json": "application/json",
+    ".csv": "text/csv",
+    ".html": "text/html",
+    ".css": "text/css",
+    ".js": "text/javascript",
+    ".txt": "text/plain",
+}
+# Avoid reading Windows HKEY_CLASSES_ROOT registry under resource pressure (WinError 1450)
+_SAFE_MIME_DB = mimetypes.MimeTypes(filenames=())
 
 
 def resolve_in_workspace(workspace_root: str | Path, rel_path: str) -> Path:
@@ -94,7 +117,9 @@ class WorkspaceFiles:
         size = target.stat().st_size
         if size > MAX_RAW_BYTES:
             raise ValueError(f"{rel_path} is too large to preview ({size} bytes)")
-        mime, _ = mimetypes.guess_type(str(target))
+        mime = _SAFE_MIME_MAP.get(target.suffix.lower())
+        if not mime:
+            mime, _ = _SAFE_MIME_DB.guess_type(str(target))
         return target.read_bytes(), mime or "application/octet-stream", size
 
     def create_entry(self, rel_path: str, kind: str = "file", content: str = "") -> Dict[str, any]:

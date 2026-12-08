@@ -57,38 +57,59 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-def _memory_store() -> ExperientialMemoryStore:
+def _user_base_workspace(auth: Optional[AuthResult] = None) -> Path:
+    """Resolve the base workspace directory, optionally isolated per Supabase user."""
+    base = Path(config.workspace_root).resolve()
+    if config.multi_tenant_workspaces and auth is not None and auth.mode == "supabase" and auth.user_id:
+        safe_uid = "".join(c for c in auth.user_id if c.isalnum() or c in "-_")[:64]
+        if safe_uid:
+            user_ws = (base / ".users" / safe_uid).resolve()
+            user_ws.mkdir(parents=True, exist_ok=True)
+            return user_ws
+    return base
+
+
+def _memory_store(base_root: Optional[Path] = None) -> ExperientialMemoryStore:
     """Shared streaming lesson store for the configured workspace.
 
     Every engine path (module-level, REST turns, WS sessions) reads/writes
     the same bank, so lessons learned anywhere transfer everywhere
     (ReHarness continual learning across sessions).
     """
-    return ExperientialMemoryStore.for_workspace(config.workspace_root)
+    return ExperientialMemoryStore.for_workspace(base_root or config.workspace_root)
 
 
-def get_session_workspace(session_id: Optional[str] = None) -> Path:
-    """Returns the isolated worktree directory for session_id if configured, or the global workspace root."""
+def get_session_workspace(
+    session_id: Optional[str] = None,
+    base_root: Optional[Path] = None,
+) -> Path:
+    """Returns the isolated worktree directory for session_id if configured, or base workspace."""
+    base = (base_root or Path(config.workspace_root)).resolve()
     if not session_id:
-        return Path(config.workspace_root)
+        return base
     safe_id = "".join(c for c in session_id if c.isalnum() or c in "-_")[:64]
     if not safe_id:
-        return Path(config.workspace_root)
-    log = SessionLog(sessions_root(config.workspace_root) / safe_id)
+        return base
+    log = SessionLog(sessions_root(base) / safe_id)
     meta = log.load_meta()
     wt = meta.get("worktree_path")
     if wt and Path(wt).exists():
         return Path(wt)
-    return Path(config.workspace_root)
+    return base
 
 
 engine: AgentEngine = AgentEngine(config, memory_store=_memory_store())
 _browser_sessions: Dict[str, Any] = {}
 
 
-def get_browser_manager(session_id: Optional[str] = None):
+def get_browser_manager(session_id: Optional[str] = None, auth: Optional[AuthResult] = None):
     from towiu.browser import BrowserSessionManager
-    key = session_id or "__default__"
+    uid_prefix = (
+        f"{auth.user_id}:"
+        if config.multi_tenant_workspaces and auth is not None and auth.user_id
+        else ""
+    )
+    key = f"{uid_prefix}{session_id or '__default__'}"
     mgr = _browser_sessions.get(key)
     if mgr is None:
         mgr = BrowserSessionManager()
@@ -250,10 +271,10 @@ async def update_config(
 
 
 @app.get("/sessions")
-async def get_sessions(_: AuthResult = Depends(require_rest_auth)):
+async def get_sessions(auth: AuthResult = Depends(require_rest_auth)):
     """List historical and active sessions for the sessions rail."""
     from towiu.sessions import list_sessions
-    return {"status": "ok", "sessions": list_sessions(config.workspace_root)}
+    return {"status": "ok", "sessions": list_sessions(_user_base_workspace(auth))}
 
 
 @app.post("/sessions")
@@ -262,17 +283,18 @@ async def create_session_endpoint(
     auth: AuthResult = Depends(require_rest_auth),
 ):
     """Creates a new session, optionally bound to an isolated git worktree branch."""
-    sid, log = open_session(config.workspace_root)
+    base_ws = _user_base_workspace(auth)
+    sid, log = open_session(base_ws)
     branch = req.branch
     worktree_path = None
     if req.worktree:
         try:
             branch = req.branch or f"session/{sid}"
-            wt_dir = Path(config.workspace_root) / ".towiu_meta" / "worktrees" / sid
+            wt_dir = base_ws / ".towiu_meta" / "worktrees" / sid
             wt_dir.parent.mkdir(parents=True, exist_ok=True)
             chk_proc = await asyncio.create_subprocess_exec(
                 "git", "rev-parse", "HEAD",
-                cwd=str(config.workspace_root),
+                cwd=str(base_ws),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -280,7 +302,7 @@ async def create_session_endpoint(
             if chk_proc.returncode != 0:
                 init_commit = await asyncio.create_subprocess_exec(
                     "git", "commit", "--allow-empty", "-m", "chore: initialize repo for TOWIU harness",
-                    cwd=str(config.workspace_root),
+                    cwd=str(base_ws),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -288,7 +310,7 @@ async def create_session_endpoint(
 
             proc = await asyncio.create_subprocess_exec(
                 "git", "worktree", "add", str(wt_dir), "-b", branch,
-                cwd=str(config.workspace_root),
+                cwd=str(base_ws),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -334,12 +356,12 @@ async def create_session_endpoint(
 @app.post("/session/fork")
 async def fork_session_endpoint(
     req: ForkSessionRequest,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
     """Time-travel forks an existing session from a turn/checkpoint into a new session."""
     from towiu.sessions import fork_session
     child_id, _ = fork_session(
-        config.workspace_root,
+        _user_base_workspace(auth),
         req.session_id,
         event_index=req.event_index,
         new_prompt=req.new_prompt,
@@ -537,7 +559,7 @@ async def put_user_settings_endpoint(
 @app.post("/turn")
 async def execute_turn(
     req: RunTurnRequest,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
     """Synchronous REST turn execution with optional BYOK override."""
     custom_client = None
@@ -545,13 +567,14 @@ async def execute_turn(
         from towiu.client import LLMClient
         custom_client = LLMClient(req.custom_model)
 
-    session_id, log = open_session(config.workspace_root, req.session_id)
-    session_ws = get_session_workspace(session_id)
+    base_ws = _user_base_workspace(auth)
+    session_id, log = open_session(base_ws, req.session_id)
+    session_ws = get_session_workspace(session_id, base_root=base_ws)
     session_policy = build_policy(req.policy, req.require_approval)
     turn_engine = AgentEngine(
         config,
         policy=session_policy,
-        memory_store=_memory_store(),
+        memory_store=_memory_store(base_ws),
         workspace_root=session_ws,
     )
 
@@ -655,9 +678,10 @@ async def websocket_agent_stream(
             require_approval = task_data.get("require_approval", config.require_approval)
             resume = task_data.get("resume", False)
 
+            base_ws = _user_base_workspace(auth)
             # Session identity: client may supply one to resume; otherwise
             # a fresh session is created. The log is the source of truth.
-            session_id, log = open_session(config.workspace_root, task_data.get("session_id") or session_id)
+            session_id, log = open_session(base_ws, task_data.get("session_id") or session_id)
             if resume and log.exists():
                 replayed = log.history()
                 if replayed:
@@ -676,7 +700,7 @@ async def websocket_agent_stream(
             session_policy = build_policy(policy_name, require_approval)
 
             from towiu.repro import ReproductionEngine
-            repro_engine = ReproductionEngine(Path(config.workspace_root) / ".sessions" / session_id)
+            repro_engine = ReproductionEngine(base_ws / ".sessions" / session_id)
 
             async def stream_event(event: Dict[str, Any]):
                 event["session_id"] = session_id
@@ -687,14 +711,14 @@ async def websocket_agent_stream(
                     from towiu.notifications import dispatch_webhook
                     asyncio.create_task(dispatch_webhook(config, event))
 
-            session_ws = get_session_workspace(session_id)
+            session_ws = get_session_workspace(session_id, base_root=base_ws)
             session_engine = AgentEngine(
                 config,
                 policy=session_policy,
                 repro_engine=repro_engine,
-                memory_store=_memory_store(),
+                memory_store=_memory_store(base_ws),
                 workspace_root=session_ws,
-                browser_manager=get_browser_manager(session_id),
+                browser_manager=get_browser_manager(session_id, auth=auth),
             )
 
             try:
@@ -748,13 +772,29 @@ async def websocket_agent_stream(
             if action == "switch_session":
                 target_sid = data.get("session_id")
                 if target_sid:
-                    session_id, log = open_session(config.workspace_root, target_sid)
+                    session_id, log = open_session(_user_base_workspace(auth), target_sid)
                     history_events = log.load()
                     await websocket.send_json({
                         "type": "session_switched",
                         "session_id": session_id,
                         "events": history_events,
                     })
+                continue
+
+            if action == "annotate":
+                import uuid
+                ann_event = {
+                    "type": "annotation_added",
+                    "session_id": session_id,
+                    "id": str(data.get("id") or f"ann_{uuid.uuid4().hex[:8]}"),
+                    "target_index": int(data.get("target_index", -1)),
+                    "target_kind": str(data.get("target_kind", "assistant_message")),
+                    "excerpt": str(data.get("excerpt", ""))[:600],
+                    "note": str(data.get("note", ""))[:1000],
+                }
+                if log is not None:
+                    log.append(ann_event)
+                await websocket.send_json(ann_event)
                 continue
 
             if action == "approval_response":
@@ -808,8 +848,9 @@ async def websocket_agent_stream(
         except Exception:
             pass
     finally:
-        if session_id and session_id in _browser_sessions:
-            mgr = _browser_sessions.pop(session_id, None)
+        b_key = f"{auth.user_id}:{session_id}" if (config.multi_tenant_workspaces and auth.user_id and session_id) else session_id
+        if b_key and b_key in _browser_sessions:
+            mgr = _browser_sessions.pop(b_key, None)
             if mgr is not None:
                 try:
                     await mgr.close()
@@ -866,7 +907,7 @@ async def list_files(
     auth = await _rest_authorized(token, x_pacy_token, authorization)
     if not auth.authenticated:
         raise HTTPException(status_code=401, detail=auth.reason or "Unauthorized")
-    files = WorkspaceFiles(get_session_workspace(session_id))
+    files = WorkspaceFiles(get_session_workspace(session_id, base_root=_user_base_workspace(auth)))
     try:
         return {"entries": files.list_tree(path)}
     except (PermissionError, FileNotFoundError, ValueError) as e:
@@ -884,7 +925,7 @@ async def read_file(
     auth = await _rest_authorized(token, x_pacy_token, authorization)
     if not auth.authenticated:
         raise HTTPException(status_code=401, detail=auth.reason or "Unauthorized")
-    files = WorkspaceFiles(get_session_workspace(session_id))
+    files = WorkspaceFiles(get_session_workspace(session_id, base_root=_user_base_workspace(auth)))
     try:
         return files.read(path)
     except (PermissionError, FileNotFoundError, ValueError) as e:
@@ -901,7 +942,7 @@ async def write_file(
     auth = await _rest_authorized(token, x_pacy_token, authorization)
     if not auth.authenticated:
         raise HTTPException(status_code=401, detail=auth.reason or "Unauthorized")
-    files = WorkspaceFiles(get_session_workspace(req.session_id))
+    files = WorkspaceFiles(get_session_workspace(req.session_id, base_root=_user_base_workspace(auth)))
     try:
         return files.write(req.path, req.content)
     except (PermissionError, FileNotFoundError, ValueError) as e:
@@ -942,9 +983,9 @@ class SessionRevertRequest(BaseModel):
 async def read_raw_file(
     path: str,
     session_id: Optional[str] = None,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
-    files = WorkspaceFiles(get_session_workspace(session_id))
+    files = WorkspaceFiles(get_session_workspace(session_id, base_root=_user_base_workspace(auth)))
     try:
         raw, mime, _size = files.read_raw(path)
         return Response(content=raw, media_type=mime)
@@ -956,10 +997,10 @@ async def read_raw_file(
 async def get_single_file_diff(
     path: str,
     session_id: Optional[str] = None,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
     """Return original (HEAD) and current working-copy contents for side-by-side Monaco DiffEditor."""
-    root = get_session_workspace(session_id)
+    root = get_session_workspace(session_id, base_root=_user_base_workspace(auth))
     files = WorkspaceFiles(root)
     try:
         current_data = files.read(path)
@@ -982,9 +1023,9 @@ async def get_single_file_diff(
 @app.post("/file/create")
 async def create_file_or_dir(
     req: FileCreateRequest,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
-    files = WorkspaceFiles(get_session_workspace(req.session_id))
+    files = WorkspaceFiles(get_session_workspace(req.session_id, base_root=_user_base_workspace(auth)))
     try:
         return files.create_entry(req.path, kind=req.kind, content=req.content)
     except (PermissionError, FileNotFoundError, ValueError) as e:
@@ -994,9 +1035,9 @@ async def create_file_or_dir(
 @app.post("/file/rename")
 async def rename_file_or_dir(
     req: FileRenameRequest,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
-    files = WorkspaceFiles(get_session_workspace(req.session_id))
+    files = WorkspaceFiles(get_session_workspace(req.session_id, base_root=_user_base_workspace(auth)))
     try:
         return files.rename_entry(req.old_path, req.new_path)
     except (PermissionError, FileNotFoundError, ValueError) as e:
@@ -1007,9 +1048,9 @@ async def rename_file_or_dir(
 async def delete_file_or_dir(
     path: str,
     session_id: Optional[str] = None,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
-    files = WorkspaceFiles(get_session_workspace(session_id))
+    files = WorkspaceFiles(get_session_workspace(session_id, base_root=_user_base_workspace(auth)))
     try:
         return files.delete_entry(path)
     except (PermissionError, FileNotFoundError, ValueError) as e:
@@ -1020,9 +1061,9 @@ async def delete_file_or_dir(
 async def search_workspace_files(
     q: str = "",
     session_id: Optional[str] = None,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
-    files = WorkspaceFiles(get_session_workspace(session_id))
+    files = WorkspaceFiles(get_session_workspace(session_id, base_root=_user_base_workspace(auth)))
     return {"entries": files.search_files(q)}
 
 
@@ -1030,19 +1071,19 @@ async def search_workspace_files(
 async def grep_workspace_files(
     q: str = "",
     session_id: Optional[str] = None,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
-    files = WorkspaceFiles(get_session_workspace(session_id))
+    files = WorkspaceFiles(get_session_workspace(session_id, base_root=_user_base_workspace(auth)))
     return {"matches": files.grep_workspace(q)}
 
 
 @app.get("/mcp/servers")
 async def list_mcp_servers(
     session_id: Optional[str] = None,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
     from towiu.mcp_client import MCPClientManager
-    mgr = MCPClientManager(get_session_workspace(session_id))
+    mgr = MCPClientManager(get_session_workspace(session_id, base_root=_user_base_workspace(auth)))
     if mgr.configs:
         await mgr.discover_all()
     return {
@@ -1054,18 +1095,18 @@ async def list_mcp_servers(
 @app.get("/browser/state")
 async def get_browser_state(
     session_id: Optional[str] = None,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
-    mgr = get_browser_manager(session_id)
+    mgr = get_browser_manager(session_id, auth=auth)
     return mgr.last_state
 
 
 @app.post("/browser/action")
 async def run_browser_action(
     req: BrowserActionRequest,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
-    mgr = get_browser_manager(req.session_id)
+    mgr = get_browser_manager(req.session_id, auth=auth)
     try:
         act = req.action.lower()
         if act == "navigate":
@@ -1088,10 +1129,10 @@ async def run_browser_action(
 @app.post("/session/revert")
 async def revert_session_workspace(
     req: SessionRevertRequest,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
     from towiu.checkpoints import TurnCheckpointStore
-    ws = get_session_workspace(req.session_id)
+    ws = get_session_workspace(req.session_id, base_root=_user_base_workspace(auth))
     store = TurnCheckpointStore(ws)
     ok = store.restore_turn(req.turn_index)
     if not ok:
@@ -1117,7 +1158,7 @@ async def websocket_terminal(websocket: WebSocket, token: str | None = None):
     await websocket.accept()
     from towiu.pty_shell import PTYShellSession
 
-    term_root = get_session_workspace(session_id)
+    term_root = get_session_workspace(session_id, base_root=_user_base_workspace(auth))
     shell = PTYShellSession(term_root)
     await shell.start()
 
@@ -1214,10 +1255,10 @@ class CreatePRRequest(BaseModel):
 @app.get("/git/diff")
 async def get_workspace_diff(
     session_id: Optional[str] = None,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
     """Returns workspace git diff, status, and branch for human-in-the-loop review."""
-    root = get_session_workspace(session_id)
+    root = get_session_workspace(session_id, base_root=_user_base_workspace(auth))
     try:
         diff_proc = await asyncio.create_subprocess_exec(
             "git", "diff", "HEAD",
@@ -1279,10 +1320,10 @@ async def get_workspace_diff(
 @app.post("/git/create-pr")
 async def create_pull_request(
     req: CreatePRRequest,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
     """Creates a GitHub PR via gh CLI or prepares a formatted pull request draft."""
-    root = get_session_workspace(req.session_id)
+    root = get_session_workspace(req.session_id, base_root=_user_base_workspace(auth))
     title = req.title or "TOWIU: Autonomous update"
     body = req.body or (
         "### Summary of Changes\n"
@@ -1334,10 +1375,10 @@ class DiscardFileRequest(BaseModel):
 @app.post("/git/discard-file")
 async def discard_file_endpoint(
     req: DiscardFileRequest,
-    _: AuthResult = Depends(require_rest_auth),
+    auth: AuthResult = Depends(require_rest_auth),
 ):
     """Plandex-style selective change rejection: discards uncommitted changes for a specific file."""
-    root = get_session_workspace(req.session_id).resolve()
+    root = get_session_workspace(req.session_id, base_root=_user_base_workspace(auth)).resolve()
     file_path = req.path.strip()
     if not file_path:
         raise HTTPException(status_code=400, detail="File path is required")

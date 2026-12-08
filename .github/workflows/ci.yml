@@ -7,21 +7,6 @@ on:
     branches: [master, main]
 
 jobs:
-  backend-test:
-    name: Backend Cognitive Engine & Daemon (pytest)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - name: Install Python 3.14 & dependencies
-        run: |
-          uv python install 3.14
-          uv sync
-      - name: Run pytest suite
-        run: uv run pytest -q
-
   frontend-build:
     name: Next.js 16 Operator Console (tsc + lint + build)
     runs-on: ubuntu-latest
@@ -43,3 +28,40 @@ jobs:
         run: npm run lint
       - name: Production build
         run: npm run build
+      - name: Upload Next.js build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-next-build
+          path: ui/.next
+          retention-days: 1
+
+  backend-test:
+    name: Backend Cognitive Engine & UI E2E (pytest)
+    needs: frontend-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI runtime dependencies for E2E
+        working-directory: ui
+        run: npm ci
+      - name: Download Next.js build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ui-next-build
+          path: ui/.next
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install Python 3.14 & dependencies
+        run: |
+          uv python install 3.14
+          uv sync
+      - name: Install Playwright Chromium browser for E2E
+        run: uv run playwright install chromium --with-deps
+      - name: Run full pytest + Playwright UI E2E suite
+        run: uv run pytest -q

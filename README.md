@@ -21,6 +21,7 @@ TOWIU unifies two complementary layers of autonomous intelligence:
 2. **Human-in-the-Loop (HITL) Control Plane (`ui/` — Next.js 16)**:
    - **Modular Operator Console (`/`)**: Real-time token & tool stream, extracted `ReviewDiffPanel`, `LiveBrowserPane` (Playwright & iframe modes), `ApprovalGate` blast-radius confirmation, context utilization telemetry, and per-turn workspace revert.
    - **Mid-Run Steering (`Ctrl+Enter` / `Cmd+Enter`) & Follow-Up Queue**: Inject directives into active loops or queue sequential tasks.
+   - **AI Output Annotations & Referencing (`OutputAnnotator`)**: Highlight or pin notes on any assistant message or tool result and attach structured `@Ref` quotes straight into prompts or mid-run steers.
    - **Embedded Monaco IDE (`/ide`)**: Workspace tree CRUD (`create`, `rename`, `delete`), `Ctrl+P` quick file finder, workspace grep, side-by-side Monaco `DiffEditor`, and rich previews (Markdown, SVG, HTML, image/audio/video/PDF).
    - **Full-PTY Web Terminal (`/terminal`)**: Persistent PTY shell backed by ConPTY (`pywinpty`) on Windows and `pty.openpty()` on Unix with terminal resize events.
    - **Command Palette (`Ctrl+K`) & Dedicated Views**: Quick navigation across `/`, `/ide`, `/terminal`, `/evals`, `/meta`, `/settings`, and `/login`.
@@ -46,7 +47,7 @@ TOWIU unifies two complementary layers of autonomous intelligence:
 
 ### 1. Configure Environment (Optional)
 
-Copy `.env.example` to `.env` to configure a shared daemon secret (`PACY_SECRET_TOKEN`), Pacy Labs Supabase credentials (`PACY_SUPABASE_URL`, `PACY_SUPABASE_ANON_KEY`, or `NEXT_PUBLIC_PACY_SUPABASE_*`), and default model endpoint/API key. Apply the RLS migration in `supabase/migrations/20261202000000_towiu_pacy_labs_schema.sql` if using Supabase storage.
+Copy `.env.example` to `.env` to configure a shared daemon secret (`PACY_SECRET_TOKEN`), Pacy Labs Supabase credentials (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`), optional multi-tenant per-user workspace isolation (`TOWIU_MULTI_TENANT=true`), and default model endpoint/API key. Apply the RLS migration in `supabase/migrations/20261202000000_towiu_pacy_labs_schema.sql` if using Supabase storage.
 
 ### 2. Launch the Backend Daemon
 

@@ -72,6 +72,11 @@ class HarnessConfig(BaseModel):
     ])
     # Explicit CORS allowlist — never "*" while allow_credentials is on.
     cors_origins: list[str] = Field(default_factory=_default_cors_origins)
+    # Multi-tenant isolation: when enabled and Supabase auth identifies a user,
+    # isolate sessions and files under <workspace_root>/.users/<user_id>.
+    multi_tenant_workspaces: bool = Field(
+        default_factory=lambda: os.getenv("TOWIU_MULTI_TENANT", "").strip().lower() in {"1", "true", "yes"}
+    )
     # "safe_coding" (no shell) or "full_access". Shell commands additionally
     # require per-command human approval unless require_approval is disabled.
     default_policy: str = "safe_coding"

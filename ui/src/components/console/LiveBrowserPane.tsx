@@ -1,7 +1,10 @@
 "use client";
 
-import { Camera, Globe } from "lucide-react";
+import { useState } from "react";
+import { ArrowDown, ArrowUp, Camera, Globe, MousePointerClick, Send } from "lucide-react";
 import type { BrowserState } from "./types";
+
+export type BrowserPaneAction = "navigate" | "screenshot" | "scroll" | "click" | "type";
 
 interface LiveBrowserPaneProps {
   browserState: BrowserState | null;
@@ -11,7 +14,7 @@ interface LiveBrowserPaneProps {
   setBrowserMode: (mode: "playwright" | "iframe") => void;
   browserBusy: boolean;
   browserError: string;
-  onAction: (action: "navigate" | "screenshot" | "scroll") => void;
+  onAction: (action: BrowserPaneAction, extra?: Record<string, unknown>) => void;
 }
 
 export function LiveBrowserPane({
@@ -24,6 +27,9 @@ export function LiveBrowserPane({
   browserError,
   onAction,
 }: LiveBrowserPaneProps) {
+  const [selectorInput, setSelectorInput] = useState("");
+  const [typeInput, setTypeInput] = useState("");
+
   return (
     <div className="flex-1 flex flex-col p-4 gap-3 overflow-y-auto">
       <div className="flex flex-wrap items-center gap-2">
@@ -78,9 +84,67 @@ export function LiveBrowserPane({
             >
               <Camera className="w-3.5 h-3.5" /> Snap
             </button>
+            <button
+              type="button"
+              disabled={browserBusy}
+              onClick={() => onAction("scroll", { direction: "up", pixels: 500 })}
+              title="Scroll page up"
+              className="p-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 cursor-pointer disabled:opacity-50"
+            >
+              <ArrowUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={browserBusy}
+              onClick={() => onAction("scroll", { direction: "down", pixels: 500 })}
+              title="Scroll page down"
+              className="p-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 cursor-pointer disabled:opacity-50"
+            >
+              <ArrowDown className="w-3.5 h-3.5" />
+            </button>
           </>
         )}
       </div>
+
+      {browserMode === "playwright" && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <input
+            type="text"
+            value={selectorInput}
+            onChange={(e) => setSelectorInput(e.target.value)}
+            placeholder="CSS / text selector (e.g. button:has-text('Sign in'))"
+            className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-black/50 border border-white/10 font-mono text-slate-200 focus:outline-none focus:border-cyan-500"
+          />
+          <button
+            type="button"
+            disabled={browserBusy || !selectorInput.trim()}
+            onClick={() => onAction("click", { selector: selectorInput.trim() })}
+            className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+          >
+            <MousePointerClick className="w-3.5 h-3.5 text-cyan-400" /> Click
+          </button>
+          <input
+            type="text"
+            value={typeInput}
+            onChange={(e) => setTypeInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && selectorInput.trim()) {
+                onAction("type", { selector: selectorInput.trim(), text: typeInput, submit: true });
+              }
+            }}
+            placeholder="Text to type..."
+            className="w-44 px-2.5 py-1.5 rounded-lg bg-black/50 border border-white/10 font-mono text-slate-200 focus:outline-none focus:border-cyan-500"
+          />
+          <button
+            type="button"
+            disabled={browserBusy || !selectorInput.trim()}
+            onClick={() => onAction("type", { selector: selectorInput.trim(), text: typeInput, submit: false })}
+            className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+          >
+            <Send className="w-3.5 h-3.5 text-emerald-400" /> Type
+          </button>
+        </div>
+      )}
 
       {browserError && (
         <div role="alert" className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-xs text-rose-300">

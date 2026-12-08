@@ -8,10 +8,31 @@ import json
 import os
 import re
 import shutil
+import tomllib
 from pathlib import Path
 from typing import Dict, List
 
 from towiu.repomap import NOISY_DIRS, SUPPORTED_EXTS
+
+
+async def _run_diag_cmd(args: List[str], cwd: Path, timeout: float = 4.0) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return -1, "", "timed out"
+    return (
+        int(proc.returncode or 0),
+        stdout.decode("utf-8", errors="replace"),
+        stderr.decode("utf-8", errors="replace"),
+    )
 
 
 async def collect_file_diagnostics(file_path: Path, workspace_root: Path) -> List[str]:
@@ -30,15 +51,12 @@ async def collect_file_diagnostics(file_path: Path, workspace_root: Path) -> Lis
         ruff_bin = shutil.which("ruff")
         if ruff_bin:
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    ruff_bin, "check", "--output-format", "json", str(file_path),
-                    cwd=str(workspace_root),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                _rc, stdout, _stderr = await _run_diag_cmd(
+                    [ruff_bin, "check", "--output-format", "json", str(file_path)],
+                    workspace_root,
                 )
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
                 if stdout:
-                    items = json.loads(stdout.decode("utf-8", errors="replace"))
+                    items = json.loads(stdout)
                     for item in items[:6]:
                         loc = item.get("location") or {}
                         diagnostics.append(
@@ -46,11 +64,42 @@ async def collect_file_diagnostics(file_path: Path, workspace_root: Path) -> Lis
                         )
             except Exception:
                 pass
-    elif suffix in {".json"}:
+    elif suffix == ".json":
         try:
             json.loads(file_path.read_text(encoding="utf-8", errors="replace"))
         except json.JSONDecodeError as e:
             diagnostics.append(f"JSONDecodeError line {e.lineno} col {e.colno}: {e.msg}")
+    elif suffix == ".toml":
+        try:
+            tomllib.loads(file_path.read_text(encoding="utf-8", errors="replace"))
+        except tomllib.TOMLDecodeError as e:
+            diagnostics.append(f"TOMLDecodeError: {e}")
+    elif suffix in {".js", ".mjs", ".cjs"}:
+        node_bin = shutil.which("node")
+        if node_bin:
+            try:
+                rc, _out, err = await _run_diag_cmd(
+                    [node_bin, "--check", str(file_path)],
+                    workspace_root,
+                )
+                if rc > 0 and err.strip():
+                    diagnostics.append(err.strip().splitlines()[-1][:200])
+            except Exception:
+                pass
+    elif suffix in {".ts", ".tsx"}:
+        tsc_bin = shutil.which("tsc.cmd" if os.name == "nt" else "tsc")
+        if tsc_bin:
+            try:
+                rc, out, _err = await _run_diag_cmd(
+                    [tsc_bin, "--noEmit", "--allowJs", "--pretty", "false", str(file_path)],
+                    workspace_root,
+                    timeout=8.0,
+                )
+                if rc > 0 and out.strip():
+                    for line in out.strip().splitlines()[:6]:
+                        diagnostics.append(line[:200])
+            except Exception:
+                pass
 
     return diagnostics
 

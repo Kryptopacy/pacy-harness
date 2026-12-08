@@ -71,8 +71,9 @@ async def _accumulate_stream(
     tools: List[Dict[str, Any]],
     event_callback: Optional[EventCallback],
 ) -> Dict[str, Any]:
-    """Stream one response, emitting assistant deltas, and return the assembled message."""
+    """Stream one response, emitting assistant & reasoning deltas, and return the assembled message."""
     content_parts: List[str] = []
+    reasoning_parts: List[str] = []
     # tool_calls arrive as deltas indexed by position: {index: {"id","name","arguments"}}
     partial_calls: Dict[int, Dict[str, str]] = {}
     finish_reason: Optional[str] = None
@@ -83,6 +84,11 @@ async def _accumulate_stream(
             usage_data = chunk["usage"]
         for choice in chunk.get("choices", []):
             delta = choice.get("delta", {}) or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                if event_callback:
+                    await event_callback({"type": "reasoning_delta", "content": reasoning})
             content = delta.get("content")
             if content:
                 content_parts.append(content)
@@ -106,6 +112,8 @@ async def _accumulate_stream(
         "role": "assistant",
         "content": "".join(content_parts) or None,
     }
+    if reasoning_parts:
+        message["_reasoning"] = "".join(reasoning_parts)
     if partial_calls:
         message["tool_calls"] = [
             {
@@ -528,6 +536,7 @@ class AgentEngine:
                 return convo
 
             provider_usage = message.pop("_usage", None)
+            reasoning_trace = message.pop("_reasoning", None)
             est_toks = estimate_tokens(convo + [message])
             prompt_toks = (
                 int(provider_usage.get("prompt_tokens", 0))
@@ -562,8 +571,11 @@ class AgentEngine:
             content = message.get("content")
             tool_calls = message.get("tool_calls")
 
-            if content and event_callback:
-                await event_callback({"type": "assistant_message", "content": content})
+            if (content or reasoning_trace) and event_callback:
+                ev_msg: Dict[str, Any] = {"type": "assistant_message", "content": content or ""}
+                if reasoning_trace:
+                    ev_msg["reasoning"] = reasoning_trace
+                await event_callback(ev_msg)
 
             if not tool_calls:
                 # Agent decided it finished its task — but if reproduction

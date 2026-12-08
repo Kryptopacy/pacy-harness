@@ -22,7 +22,12 @@ RUN uv sync --frozen --no-dev
 
 FROM python:3.14-slim
 
-RUN groupadd -r pacy && useradd -r -g pacy pacy \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r pacy && useradd -r -g pacy pacy \
     && mkdir -p /workspace && chown pacy:pacy /workspace
 
 WORKDIR /app
