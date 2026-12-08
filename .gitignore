@@ -1,0 +1,38 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+env/
+venv/
+
+# Testing & Cache
+.pytest_cache/
+.coverage
+htmlcov/
+
+# TOWIU Harness & Session Data
+.sessions/
+.towiu_meta/
+.pacy_repro/
+
+# Node & Next.js
+node_modules/
+ui/node_modules/
+.next/
+ui/.next/
+out/
+ui/out/
+*.log

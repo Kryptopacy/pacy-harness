@@ -1,0 +1,32 @@
+# Pacy Harness dashboard — Next.js standalone-ish build.
+# NEXT_PUBLIC_* vars are inlined at build time; pass them via build args
+# (docker-compose sets these from its environment block).
+
+FROM node:20-alpine AS builder
+
+WORKDIR /app
+COPY ui/package.json ui/package-lock.json* ./
+RUN npm ci || npm install
+
+COPY ui ./
+ARG NEXT_PUBLIC_DAEMON_HTTP_URL=""
+ARG NEXT_PUBLIC_DAEMON_WS_URL=""
+ENV NEXT_PUBLIC_DAEMON_HTTP_URL=$NEXT_PUBLIC_DAEMON_HTTP_URL \
+    NEXT_PUBLIC_DAEMON_WS_URL=$NEXT_PUBLIC_DAEMON_WS_URL \
+    NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
+
+
+FROM node:20-alpine
+
+RUN addgroup -S pacy && adduser -S pacy -G pacy
+
+WORKDIR /app
+COPY --from=builder --chown=pacy:pacy /app/.next ./.next
+COPY --from=builder --chown=pacy:pacy /app/node_modules ./node_modules
+COPY --from=builder --chown=pacy:pacy /app/package.json ./package.json
+
+USER pacy
+
+EXPOSE 3000
+CMD ["npm", "run", "start"]

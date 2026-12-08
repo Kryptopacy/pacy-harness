@@ -1,0 +1,37 @@
+services:
+  # Agent Daemon Service
+  pacy-daemon:
+    build:
+      context: .
+      dockerfile: Dockerfile.daemon
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    environment:
+      # Required: the daemon refuses to start wide open. Set a strong token.
+      - PACY_SECRET_TOKEN=${PACY_SECRET_TOKEN:?Set PACY_SECRET_TOKEN in your environment or .env file}
+      # Supabase Auth (optional but recommended): when set, users sign in via
+      # magic link / email+password / Google and the shared token is ignored.
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
+      - TOWIU_AUTH_ALLOW_EMAILS=${TOWIU_AUTH_ALLOW_EMAILS:-}
+      - DEFAULT_MODEL_URL=http://your-cloud-gpu-ip:8000/v1
+      - DEFAULT_MODEL_NAME=Qwen/Qwen2.5-Coder-32B-Instruct
+    volumes:
+      - ./workspace:/workspace
+
+  # Web Dashboard Service (harness.pacylabs.xyz)
+  pacy-ui:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+      args:
+        - NEXT_PUBLIC_DAEMON_HTTP_URL=https://harness-api.pacylabs.xyz
+        - NEXT_PUBLIC_DAEMON_WS_URL=wss://harness-api.pacylabs.xyz/ws
+        - NEXT_PUBLIC_SUPABASE_URL=${SUPABASE_URL:-}
+        - NEXT_PUBLIC_SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY:-}
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      - pacy-daemon

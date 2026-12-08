@@ -1,0 +1,15 @@
+# Cloudflare Tunnel Configuration for harness.pacylabs.xyz
+tunnel: pacy-harness-tunnel
+credentials-file: /etc/cloudflared/credentials.json
+
+ingress:
+  # Next.js 16 Web Dashboard
+  - hostname: harness.pacylabs.xyz
+    service: http://localhost:3000
+
+  # FastAPI Daemon & WebSocket Stream
+  - hostname: harness-api.pacylabs.xyz
+    service: http://localhost:8765
+
+  # Default catch-all
+  - service: http_status:404
