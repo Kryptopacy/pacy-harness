@@ -64,7 +64,9 @@ class HarnessConfig(BaseModel):
     # magic link / email+password / Google OAuth and present Supabase JWTs;
     # the shared token is then ignored.
     supabase_url: str = Field(default_factory=lambda: os.getenv("SUPABASE_URL", ""))
-    supabase_anon_key: str = Field(default_factory=lambda: os.getenv("SUPABASE_ANON_KEY", ""))
+    supabase_anon_key: str = Field(
+        default_factory=lambda: os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
+    )
     # Optional allowlist: empty = any authenticated user of the Supabase
     # project; non-empty = only these emails may connect.
     auth_allow_emails: list[str] = Field(default_factory=lambda: [

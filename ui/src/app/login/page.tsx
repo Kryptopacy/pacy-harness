@@ -3,20 +3,23 @@
 import Link from "next/link";
 import { useEffect, useState, FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { KeyRound, Mail, Loader2, ShieldCheck, ArrowRight } from "lucide-react";
+import { KeyRound, Loader2, ShieldCheck, ArrowRight, Eye, EyeOff } from "lucide-react";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import { storeSupabaseToken, storeSharedToken } from "@/lib/auth";
 import { daemonHttpUrl } from "@/lib/daemon";
 
 type AuthMode = "loading" | "supabase" | "token" | "none";
+type SupabaseTab = "signin" | "signup";
 
 export default function LoginPage() {
   const router = useRouter();
   const [mode, setMode] = useState<AuthMode>("loading");
+  const [tab, setTab] = useState<SupabaseTab>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [sharedToken, setSharedToken] = useState("");
-  const [magicSent, setMagicSent] = useState(false);
+  const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -28,6 +31,19 @@ export default function LoginPage() {
         setMode(data.mode === "supabase" && !isSupabaseConfigured ? "token" : data.mode);
       } catch {
         setMode(isSupabaseConfigured ? "supabase" : "token");
+      }
+      if (typeof window !== "undefined") {
+        const searchParams = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+        const cbErr =
+          searchParams.get("error_description") ||
+          searchParams.get("error") ||
+          hashParams.get("error_description") ||
+          hashParams.get("error");
+        if (cbErr) {
+          setError(decodeURIComponent(cbErr.replace(/\+/g, " ")));
+          window.history.replaceState(null, "", window.location.pathname);
+        }
       }
     })();
   }, []);
@@ -42,24 +58,67 @@ export default function LoginPage() {
     router.push("/");
   };
 
+  useEffect(() => {
+    if (!supabase) return;
+    supabase.auth.getSession().then(({ data }) => {
+      if (data?.session?.access_token) {
+        storeSupabaseToken(data.session.access_token);
+        router.push("/");
+      }
+    });
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_IN" && session?.access_token) {
+        storeSupabaseToken(session.access_token);
+        router.push("/");
+      }
+    });
+    return () => data.subscription.unsubscribe();
+  }, [router]);
+
   const signInWithGoogle = async () => {
     if (!supabase) return;
     setBusy(true);
     setError("");
+    setNotice("");
     const { error } = await supabase.auth.signInWithOAuth({
       provider: "google",
       options: { redirectTo: window.location.origin + "/login" },
     });
-    if (error) setError(error.message);
-    setBusy(false);
+    if (error) {
+      setError(error.message);
+      setBusy(false);
+    }
   };
 
-  const signInWithPassword = async (e?: FormEvent) => {
+  const handlePasswordSubmit = async (e?: FormEvent) => {
     e?.preventDefault();
-    if (!supabase || !email || !password) return;
+    if (!supabase || !email.trim() || !password) return;
     setBusy(true);
     setError("");
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    setNotice("");
+
+    if (tab === "signup") {
+      const { data, error } = await supabase.auth.signUp({
+        email: email.trim(),
+        password,
+        options: { emailRedirectTo: window.location.origin + "/login" },
+      });
+      setBusy(false);
+      if (error) {
+        setError(error.message);
+        return;
+      }
+      if (data?.session?.access_token) {
+        storeSupabaseToken(data.session.access_token);
+        router.push("/");
+        return;
+      }
+      setNotice(`Verification link sent to ${email.trim()}. Confirm your email, then sign in.`);
+      setTab("signin");
+      return;
+    }
+
+    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
     setBusy(false);
     if (error) {
       setError(error.message);
@@ -69,11 +128,12 @@ export default function LoginPage() {
   };
 
   const sendMagicLink = async () => {
-    if (!supabase || !email) return;
+    if (!supabase || !email.trim()) return;
     setBusy(true);
     setError("");
+    setNotice("");
     const { error } = await supabase.auth.signInWithOtp({
-      email,
+      email: email.trim(),
       options: { emailRedirectTo: window.location.origin + "/login" },
     });
     setBusy(false);
@@ -81,7 +141,26 @@ export default function LoginPage() {
       setError(error.message);
       return;
     }
-    setMagicSent(true);
+    setNotice(`Magic sign-in link sent to ${email.trim()}. Open it on this device to finish.`);
+  };
+
+  const sendPasswordReset = async () => {
+    if (!supabase || !email.trim()) {
+      setError("Enter your email address above first so we can send a reset link.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+      redirectTo: window.location.origin + "/settings",
+    });
+    setBusy(false);
+    if (error) {
+      setError(error.message);
+      return;
+    }
+    setNotice(`Password reset instructions sent to ${email.trim()}.`);
   };
 
   const saveSharedToken = async (e?: FormEvent) => {
@@ -106,21 +185,11 @@ export default function LoginPage() {
       storeSharedToken(candidate);
       router.push("/");
     } catch {
-      // Daemon unreachable: store token anyway with a warning or report error
       setError("Could not reach daemon to verify token. Confirm the daemon is running.");
     } finally {
       setBusy(false);
     }
   };
-
-  useEffect(() => {
-    if (!supabase) return;
-    const { data } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "SIGNED_IN") finish();
-    });
-    return () => data.subscription.unsubscribe();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   return (
     <div className="flex-1 flex items-center justify-center p-6">
@@ -130,8 +199,10 @@ export default function LoginPage() {
             <ShieldCheck className="w-6 h-6" />
           </div>
           <div>
-            <h1 className="text-lg font-bold text-white">Sign in to TOWIU</h1>
-            <p className="text-xs text-slate-400">Authenticate with the daemon&apos;s configured identity provider.</p>
+            <h1 className="text-lg font-bold text-white">
+              {tab === "signup" && mode === "supabase" ? "Create a Pacy Labs Account" : "Sign in to TOWIU"}
+            </h1>
+            <p className="text-xs text-slate-400">Shared Pacy Labs Auth across Console, IDE, and Terminal.</p>
           </div>
         </div>
 
@@ -147,16 +218,47 @@ export default function LoginPage() {
               type="button"
               onClick={signInWithGoogle}
               disabled={busy}
-              className="w-full py-2.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer transition-colors"
+              className="w-full py-2.5 px-4 rounded-lg bg-white text-slate-900 hover:bg-slate-100 text-sm font-semibold flex items-center justify-center gap-2.5 disabled:opacity-50 cursor-pointer transition-colors"
             >
-              <Mail className="w-4 h-4" /> Continue with Google
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+                <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+              </svg>
+              Continue with Google
             </button>
 
-            <div className="flex items-center gap-3 text-[10px] text-slate-500">
-              <div className="h-px flex-1 bg-white/10" /> or <div className="h-px flex-1 bg-white/10" />
+            <div className="flex items-center gap-3 text-[10px] text-slate-500 uppercase tracking-wider">
+              <div className="h-px flex-1 bg-white/10" /> or with email <div className="h-px flex-1 bg-white/10" />
             </div>
 
-            <form onSubmit={signInWithPassword} className="space-y-3">
+            <div role="tablist" aria-label="Authentication mode" className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-black/40 border border-white/10 text-xs">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "signin"}
+                onClick={() => { setTab("signin"); setError(""); setNotice(""); }}
+                className={`py-1.5 rounded-md font-semibold cursor-pointer transition-colors ${
+                  tab === "signin" ? "bg-blue-600 text-white" : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "signup"}
+                onClick={() => { setTab("signup"); setError(""); setNotice(""); }}
+                className={`py-1.5 rounded-md font-semibold cursor-pointer transition-colors ${
+                  tab === "signup" ? "bg-blue-600 text-white" : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Create Account
+              </button>
+            </div>
+
+            <form onSubmit={handlePasswordSubmit} className="space-y-3">
               <div>
                 <label htmlFor="login-email" className="block text-xs font-medium text-slate-300 mb-1">
                   Email
@@ -166,47 +268,74 @@ export default function LoginPage() {
                   type="email"
                   required
                   value={email}
-                  placeholder="you@company.com"
+                  placeholder="you@pacylabs.xyz"
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-lg bg-black/50 border border-white/10 text-white text-sm focus:outline-none focus:border-blue-500"
                 />
               </div>
               <div>
-                <label htmlFor="login-password" className="block text-xs font-medium text-slate-300 mb-1">
-                  Password <span className="text-slate-500 font-normal">(optional for Magic Link)</span>
-                </label>
-                <input
-                  id="login-password"
-                  type="password"
-                  value={password}
-                  placeholder="••••••••••••"
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-black/50 border border-white/10 text-white text-sm focus:outline-none focus:border-blue-500"
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="login-password" className="block text-xs font-medium text-slate-300">
+                    Password {tab === "signin" && <span className="text-slate-500 font-normal">(optional for Magic Link)</span>}
+                  </label>
+                  {tab === "signin" && (
+                    <button
+                      type="button"
+                      onClick={sendPasswordReset}
+                      className="text-[11px] text-blue-400 hover:text-blue-300 cursor-pointer"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    id="login-password"
+                    type={showPassword ? "text" : "password"}
+                    required={tab === "signup"}
+                    minLength={tab === "signup" ? 8 : undefined}
+                    value={password}
+                    placeholder={tab === "signup" ? "At least 8 characters" : "••••••••••••"}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full pl-3.5 pr-10 py-2.5 rounded-lg bg-black/50 border border-white/10 text-white text-sm focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                    className="absolute right-2.5 top-2.5 p-1 text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               <div className="flex gap-2 pt-1">
                 <button
                   type="submit"
-                  disabled={busy || !email || !password}
+                  disabled={busy || !email.trim() || !password}
                   className="flex-1 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold disabled:opacity-50 cursor-pointer transition-colors"
                 >
-                  {busy ? "Signing in…" : "Sign In"}
+                  {busy
+                    ? tab === "signup" ? "Creating account…" : "Signing in…"
+                    : tab === "signup" ? "Sign Up" : "Sign In"}
                 </button>
-                <button
-                  type="button"
-                  onClick={sendMagicLink}
-                  disabled={busy || !email}
-                  className="flex-1 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-sm font-semibold disabled:opacity-50 cursor-pointer transition-colors"
-                >
-                  {magicSent ? "Magic link sent ✓" : "Magic Link"}
-                </button>
+                {tab === "signin" && (
+                  <button
+                    type="button"
+                    onClick={sendMagicLink}
+                    disabled={busy || !email.trim()}
+                    className="flex-1 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 text-white text-sm font-semibold disabled:opacity-50 cursor-pointer transition-colors"
+                  >
+                    Magic Link
+                  </button>
+                )}
               </div>
             </form>
 
-            {magicSent && (
-              <p className="text-xs text-emerald-400">
-                Check your inbox — open the link on this device to finish signing in.
-              </p>
+            {notice && (
+              <div role="status" className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-300">
+                {notice}
+              </div>
             )}
           </div>
         )}
